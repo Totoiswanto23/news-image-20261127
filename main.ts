@@ -1,48 +1,90 @@
-// news-image-20261127 — copies the entry image to the output directory.
-// Node 22, standard library only. No network, deterministic: the same
-// bytes are written on every run.
-import { copyFileSync, readFileSync, statSync } from "node:fs";
+// Entry runner for the news-image-20261127 make.fun bounty.
+//
+// It validates the finished entry image (entry.png, sitting next to this
+// file) and copies it byte-for-byte into the output directory, then checks
+// the copy matches the original by comparing SHA-256 hashes.
+//
+// Usage:
+//   MAKEFUN_OUTPUT_DIR=/output node main.ts
+//
+// No network access, no dependencies beyond the Node standard library.
+
+import { createHash } from "node:crypto";
+import {
+  copyFileSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const source = join(here, "entry.png");
+const MAX_BYTES = 1_048_576;
+const MAX_SIDE = 1024;
 
-const outDir = process.env.MAKEFUN_OUTPUT_DIR;
-if (!outDir) {
-  throw new Error("MAKEFUN_OUTPUT_DIR is not set");
-}
-const target = join(outDir, "entry.png");
+// The eight bytes every PNG file starts with. Checking them first makes
+// sure we are looking at a real PNG before trusting anything else in it.
+const PNG_SIGNATURE = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+]);
 
-// Read the bundled image and check it is a whole PNG within the limits:
-// at most 1 MiB and at most 1024 by 1024 pixels.
-const bytes = readFileSync(source);
-if (bytes.length > 1048576) {
-  throw new Error(`entry.png is ${bytes.length} bytes, over the 1 MiB limit`);
+function fail(message) {
+  console.error(`error: ${message}`);
+  process.exit(1);
 }
-const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-if (!bytes.subarray(0, 8).equals(pngSignature)) {
-  throw new Error("entry.png is not a PNG file");
-}
-// A whole PNG needs at least the 8-byte signature plus the 25-byte IHDR
-// chunk; without that check a truncated file would fail later with a
-// confusing out-of-range read instead of a clear error.
-if (bytes.length < 33 || bytes.subarray(12, 16).toString("ascii") !== "IHDR") {
-  throw new Error("entry.png is truncated: no IHDR chunk");
-}
-const width = bytes.readUInt32BE(16);
-const height = bytes.readUInt32BE(20);
-if (width > 1024 || height > 1024) {
-  throw new Error(`entry.png is ${width}x${height}, over the 1024x1024 limit`);
-}
-console.log(`entry.png: ${width}x${height}, ${bytes.length} bytes — OK`);
 
-// Copy the image to the output directory, then verify the copy byte for
-// byte so a partial write can never pass silently.
-copyFileSync(source, target);
-const written = readFileSync(target);
-if (!written.equals(bytes)) {
-  throw new Error("verification failed: /output/entry.png differs from entry.png");
+function sha256Of(filePath) {
+  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
 }
-const size = statSync(target).size;
-console.log(`wrote ${target} (${size} bytes) — verified identical`);
+
+function main() {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const source = join(here, "entry.png");
+
+  let data;
+  try {
+    data = readFileSync(source);
+  } catch {
+    fail(`could not read ${source}`);
+  }
+
+  if (data.length > MAX_BYTES) {
+    fail(`entry.png is ${data.length} bytes, over the ${MAX_BYTES} byte limit`);
+  }
+
+  if (
+    data.length < 33 ||
+    !data.subarray(0, 8).equals(PNG_SIGNATURE) ||
+    data.toString("ascii", 12, 16) !== "IHDR"
+  ) {
+    fail("entry.png is not a whole PNG file (bad signature or missing IHDR)");
+  }
+
+  const width = data.readUInt32BE(16);
+  const height = data.readUInt32BE(20);
+  if (width > MAX_SIDE || height > MAX_SIDE) {
+    fail(`entry.png is ${width}x${height}, over the ${MAX_SIDE}x${MAX_SIDE} limit`);
+  }
+
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR || "./output";
+  const target = join(outDir, "entry.png");
+  try {
+    mkdirSync(outDir, { recursive: true });
+    copyFileSync(source, target);
+  } catch (error) {
+    fail(`could not write ${target}: ${error.message}`);
+  }
+
+  const sourceHash = sha256Of(source);
+  const copyHash = sha256Of(target);
+  if (sourceHash !== copyHash) {
+    fail("copy check failed: the output hash does not match entry.png");
+  }
+
+  const size = statSync(target).size;
+  console.log(
+    `ok: copied entry.png (${size} bytes, ${width}x${height}) to ${target} (sha256 ${copyHash})`,
+  );
+}
+
+main();
